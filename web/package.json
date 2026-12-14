@@ -1,0 +1,33 @@
+{
+  "name": "yangcong-dashboard",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "test": "npm run test:api && npm run test:confirmation && npm run test:config && npm run test:radar-window",
+    "test:api": "sh tests/run-module.sh src/api.ts tests/api.test.cjs",
+    "test:confirmation": "sh tests/run-module.sh src/lib/confirmationHealth.ts tests/confirmationHealth.test.cjs",
+    "test:config": "node tests/vite-config.test.mjs",
+    "preview": "vite preview",
+    "test:radar-window": "sh tests/run-module.sh src/lib/radarTimeWindow.ts tests/radarTimeWindow.test.cjs"
+  },
+  "dependencies": {
+    "@tanstack/react-query": "5.101.2",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "react-router-dom": "7.18.2"
+  },
+  "devDependencies": {
+    "@types/node": "20.19.0",
+    "@types/react": "18.3.31",
+    "@types/react-dom": "18.3.7",
+    "@vitejs/plugin-react": "6.0.5",
+    "autoprefixer": "10.5.4",
+    "postcss": "8.5.26",
+    "tailwindcss": "3.4.19",
+    "typescript": "5.6.3",
+    "vite": "8.2.1"
+  }
+}

@@ -1,0 +1,131 @@
+{
+  "schema": "yangcong_front_entry_research_v2",
+  "scope_id": "front_entry_opt_v1_1",
+  "status": "semantic_only",
+  "mode": "observe",
+  "live_enabled": false,
+  "strategy_id": "r45",
+  "universe": {
+    "root": "legacy_actual_watchlist",
+    "membership_policy": "preserve_legacy",
+    "eligibility_overlay": "observe_only",
+    "remove_7d_hard_filters": false
+  },
+  "left": {
+    "trigger": "legacy_left_accepted",
+    "deduplicate_window_ms": 180000,
+    "sampling_cooldown_ms": 1800000,
+    "original_anchor_limits": "preserve_and_record"
+  },
+  "retest": {
+    "role": "formation_observe_only",
+    "geometry_price": "mid",
+    "first_bounce_ratio": "0.006",
+    "pullback_ratio": "0.002",
+    "reclaim_ratio": "0.002",
+    "max_break_below_l1_ratio": "0.002",
+    "max_l2_height_fraction": "0.5",
+    "deadline_ms": 180000,
+    "allow_live": false,
+    "min_resolvable_ticks": 2,
+    "min_resolvable_spread_multiple": 1
+  },
+  "evaluation": {
+    "primary_models": [
+      "QUALITY_PRICE_FLOW",
+      "QUALITY_PRICE"
+    ],
+    "primary_horizon_ms": 30000,
+    "secondary_horizons_ms": [
+      5000,
+      60000,
+      180000
+    ],
+    "horizon_origin": "hypothetical_buy_arrival",
+    "legacy_evidence_grade": null,
+    "nominal_usdt": null,
+    "fee_profile": null,
+    "funding_profile": null,
+    "latency_profile": null,
+    "residual_slippage_profile": null,
+    "missing_budget": null,
+    "liquidity_budget": null,
+    "split": null,
+    "bootstrap": {
+      "iterations": 2000,
+      "seed": 20261105,
+      "confidence": "0.95"
+    },
+    "secondary_models": [
+      "QUALITY_PRICE",
+      "LEGACY"
+    ]
+  },
+  "frozen_legacy": {
+    "runtime_identity": null,
+    "source_manifest_hash": null,
+    "parsed_config_hash": null,
+    "universe_membership_hash": null,
+    "breadth_config_ref": null,
+    "entry_gate_matrix_ref": null,
+    "exit_config_ref": null,
+    "risk_budget_ref": null
+  },
+  "activation": {
+    "active_policy": "LEGACY",
+    "require_exact_replay_route": true,
+    "release_candidate_ref": null,
+    "authorization_ref": null,
+    "allowed_policies": [
+      "LEGACY",
+      "QUALITY_PRICE",
+      "QUALITY_PRICE_FLOW"
+    ],
+    "forbidden_policies": [
+      "v_reversal",
+      "v_reversal_shadow",
+      "FAST_PRICE",
+      "FAST_PRICE_FLOW",
+      "RETEST_PRICE"
+    ],
+    "deployment_style": "filter_original_candidates_only"
+  },
+  "entry_scope": {
+    "candidate_source": "legacy_r45_ready_to_emit",
+    "preserve_disabled_v_reversal": true,
+    "allow_new_early_entries": false,
+    "allow_candidate_expansion": false,
+    "allow_forced_new_w_gate": false
+  },
+  "confirmation_filter": {
+    "reaction_window_ms": 10000,
+    "max_push_ratio": "0.5",
+    "min_reclaim_ratio": "0.002",
+    "min_sell_ratio": "0.5",
+    "min_recent_sell_usdt": null,
+    "feature_ttl_ms": 5000,
+    "quote_ttl_ms": 1500,
+    "feature_bar_ms": 5000,
+    "decision_origin": "original_confirmation_time"
+  },
+  "continuation_evidence_audit": {
+    "source_cohort": "original_structural_confirmation_before_continuation_gate",
+    "role": "offline_gate_audit_only",
+    "preserve_existing_live_mode": true,
+    "preserve_primary_quality_experiment": true,
+    "legacy_predicate": "valid_60s AND price_change_5s_lt_0 AND price_change_60s_lt_0 AND cvd60_lt_0",
+    "duplicate_evidence_rule": "negative_cvd60_and_buy60_lt_half_are_one_direction_fact_only_if_same_basis",
+    "same_basis_required": [
+      "window",
+      "notional_unit",
+      "aggressor_side_source",
+      "data_cutoff"
+    ],
+    "separate_legacy_raw_result_from_research_quality": true,
+    "distinguish_net_60s_change_from_current_price_response": true,
+    "unknown_policy": "record_unknown_no_zero_imputation",
+    "standalone_buy_ratio_hard_floor": null,
+    "new_live_gate_enabled": false,
+    "restore_v_reversal": false
+  }
+}

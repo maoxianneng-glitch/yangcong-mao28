@@ -1,0 +1,5 @@
+# 顶层依赖意图；升级时先改这里，再重新生成 requirements.lock。
+ccxt==4.5.52
+python-telegram-bot==22.7
+rich==13.7.1
+python-dotenv==1.2.2

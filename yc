@@ -1,0 +1,362 @@
+#!/bin/bash
+# 洋葱极简管理脚本：单一模式 = tmux
+# tmux 本身就能后台常驻（SSH 断开不影响），无需 systemd 双模式
+#
+# yc 全权管理：
+#   1) main.py  — 主业务（tmux session "yc"）
+#   2) ops/watchdog.py — 运维守护（tmux session "yc-watchdog"）
+#   3) 网页：观测台（tmux yc-dash；页面+API 同一端口，端口读 .env DASHBOARD_PORT，缺省 8787）
+# main.py 不再自己拉 watchdog，避免双实例 / 幽灵进程
+
+SESSION="yc"
+# tmux 把 yc 当成 yc-dash 的前缀。查、关、进入必须精确匹配，新建会话仍用原名。
+SESSION_T="=$SESSION"
+SESSION_WATCHDOG="yc-watchdog"
+SESSION_WEB="yc-web"
+SESSION_DASH="yc-dash"
+DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+RESTART_LOCK="/tmp/yc_restart.lock"     # 与 ops/watchdog.py 共用，避免双方撞车
+WATCHDOG_PID_FILE="/tmp/yc_watchdog.pid"
+WATCHDOG_LOG="/tmp/yc_watchdog.out"
+LIVE_RESTART_LEASE="/tmp/yc_live_restart.lease"
+
+_dashboard_port() {
+  local raw
+  raw=$(grep -E '^DASHBOARD_PORT=' "$DIR/.env" 2>/dev/null | head -1 | cut -d= -f2-)
+  raw=${raw%%#*}
+  raw=${raw//[[:space:]]/}
+  if [[ "$raw" =~ ^[0-9]+$ ]] && [ "$raw" -ge 1 ] && [ "$raw" -le 65535 ]; then
+    echo "$raw"
+  else
+    echo 8787
+  fi
+}
+
+_live_mode() {
+  cd "$DIR" || return 1
+  python3 -c 'from core.config import Config; print("testnet" if Config().use_testnet else "live")'
+}
+
+_authorize_operator_live_start() {
+  local action="${1:-start}"
+  if [ "$(_live_mode)" != "live" ]; then
+    return 0
+  fi
+  if [ ! -t 0 ]; then
+    echo "✗ 实盘后台启动需要交互确认；请在终端运行 ./yc $action"
+    return 1
+  fi
+  local answer expected
+  expected="LIVE"
+  [ "$action" = "restart" ] && expected="RESTART LIVE"
+  echo "⚠️ 即将${action}实盘主进程。输入 $expected 继续："
+  read -r answer
+  if [ "$answer" != "$expected" ]; then
+    echo "已取消"
+    return 1
+  fi
+  python3 -m core.live_start_auth lease-on
+}
+
+_prepare_live_start_ticket() {
+  local reason="${YC_RESTART_REASON:-operator}"
+  if [ "$(_live_mode)" != "live" ]; then
+    LIVE_START_TICKET_READY=""
+    return 0
+  fi
+  case "$reason" in
+    watchdog_crash|watchdog_uptime)
+      if [ ! -f "$LIVE_RESTART_LEASE" ]; then
+        echo "✗ watchdog 实盘恢复被拒：没有操作者授予的恢复租约"
+        return 1
+      fi
+      ;;
+    telegram_operator)
+      # 只有已授权 Telegram 回调刚签发的30秒一次性票据才能走到这里。
+      # issue-ticket 会原子消费确认票据；仅设置环境变量不能绕过。
+      ;;
+    operator) ;;
+    *)
+      echo "✗ 未知启动原因: $reason"
+      return 1
+      ;;
+  esac
+  python3 -m core.live_start_auth issue-ticket --reason "$reason" >/dev/null || return 1
+  if [ "$reason" = "telegram_operator" ]; then
+    # 与终端操作者确认一致：明确的人类确认同时授予 watchdog 恢复租约。
+    python3 -m core.live_start_auth lease-on >/dev/null || return 1
+  fi
+  LIVE_START_TICKET_READY=1
+}
+
+_kill_all_main() {
+  # 1) 关停可能残留的 systemd 单元（disable 不会停运行中的实例）
+  if systemctl list-unit-files 2>/dev/null | grep -q "^yangcong\.service"; then
+    systemctl stop yangcong.service 2>/dev/null || true
+  fi
+  # 2) 杀掉所有 yangcong/main.py 进程（匹配完整路径，避免漏网的 a Python command using the absolute script path）
+  pkill -f "yangcong/main.py" 2>/dev/null || true
+  pkill -f "python3 main.py" 2>/dev/null || true
+  sleep 1
+  # 3) 兜底：若仍有残留，SIGKILL
+  if pgrep -f "yangcong/main.py" >/dev/null 2>&1; then
+    pkill -9 -f "yangcong/main.py" 2>/dev/null || true
+    sleep 1
+  fi
+}
+
+_kill_all_watchdog() {
+  tmux kill-session -t "$SESSION_WATCHDOG" 2>/dev/null || true
+  # 1) 优先用 PID 文件
+  if [ -f "$WATCHDOG_PID_FILE" ]; then
+    local wpid
+    wpid=$(cat "$WATCHDOG_PID_FILE" 2>/dev/null)
+    if [ -n "$wpid" ] && kill -0 "$wpid" 2>/dev/null; then
+      kill "$wpid" 2>/dev/null || true
+    fi
+  fi
+  # 2) 兜底：扫所有 ops/watchdog.py 进程
+  pkill -f "ops/watchdog.py" 2>/dev/null || true
+  sleep 1
+  if pgrep -f "ops/watchdog.py" >/dev/null 2>&1; then
+    pkill -9 -f "ops/watchdog.py" 2>/dev/null || true
+    sleep 1
+  fi
+  rm -f "$WATCHDOG_PID_FILE"
+}
+
+_start_watchdog() {
+  # 启动前确保没有残留
+  if pgrep -f "ops/watchdog.py" >/dev/null 2>&1; then
+    echo "⚠️ watchdog 仍有残留，先清理"
+    _kill_all_watchdog
+  fi
+  # 与 main 一样交给独立 tmux；仅 nohup/disown 在部分远程执行 cgroup
+  # 结束时仍会被清理，表现为“刚启动就消失”。
+  cd "$DIR" || return 1
+  setsid tmux new-session -d -s "$SESSION_WATCHDOG" -c "$DIR" \
+    "python3 -u ops/watchdog.py > '$WATCHDOG_LOG' 2>&1" \
+    </dev/null >/dev/null 2>&1
+  sleep 2
+  if pgrep -f "ops/watchdog.py" >/dev/null 2>&1; then
+    local wpid
+    wpid=$(pgrep -f "ops/watchdog.py" | head -1)
+    echo "  ✓ watchdog 已启动 (PID $wpid)"
+  else
+    echo "  ✗ watchdog 启动失败，查看 $WATCHDOG_LOG"
+    return 1
+  fi
+}
+
+_start_tmux_with_ticket() {
+  _kill_all_main
+  # 关键：用 setsid 把 tmux server 从当前 SSH/Cursor user session cgroup 解耦
+  # 否则 systemd-logind KillUserProcesses=yes 会在用户登出时连带杀掉 tmux + main.py
+  # （watchdog 本身用 nohup+disown 已经避免了同一问题）
+  if [ -n "$LIVE_START_TICKET_READY" ]; then
+    setsid tmux new-session -d -s "$SESSION" -c "$DIR" \
+      "python3 main.py --live-start-ticket" </dev/null >/dev/null 2>&1
+  else
+    setsid tmux new-session -d -s "$SESSION" -c "$DIR" \
+      "python3 main.py" </dev/null >/dev/null 2>&1
+  fi
+  unset LIVE_START_TICKET_READY
+  sleep 1
+}
+
+_start_tmux() {
+  _prepare_live_start_ticket || return 1
+  _start_tmux_with_ticket
+}
+
+_port_up() {
+  timeout 0.4 bash -c "echo >/dev/tcp/127.0.0.1/$1" 2>/dev/null
+}
+
+_kill_web() {
+  tmux kill-session -t "$SESSION_DASH" 2>/dev/null || true
+  tmux kill-session -t "$SESSION_WEB" 2>/dev/null || true
+  pkill -f "python3 -u -m services.dashboard" 2>/dev/null || true
+  pkill -f "vite --host 127.0.0.1 --port 5173" 2>/dev/null || true
+  sleep 1
+}
+
+_start_dash() {
+  local port
+  port=$(_dashboard_port)
+  if _port_up "$port"; then
+    echo "✅ 观测台 $port 已在监听"
+    return 0
+  fi
+  tmux kill-session -t "$SESSION_DASH" 2>/dev/null || true
+  setsid tmux new-session -d -s "$SESSION_DASH" -c "$DIR" \
+    "while true; do python3 -u -m services.dashboard --host 127.0.0.1 --port $port; echo \"[\$(date -Is)] dashboard exit \$?\"; sleep 2; done" \
+    </dev/null >/dev/null 2>&1
+  sleep 2
+  if _port_up "$port"; then
+    echo "✅ 观测台 $port 已启动"
+  else
+    echo "✗ 观测台 $port 启动失败"
+    return 1
+  fi
+}
+
+_start_web() {
+  _start_dash
+}
+
+_verify_clean() {
+  # 验证：main.py 唯一 + watchdog 唯一 + 无僵尸
+  # 用 ps + comm 字段过滤，避免 tmux 等命令行字符串误匹配
+  local main_n wd_n zombies
+  main_n=$(ps -eo comm,cmd --no-headers \
+    | awk '$1 ~ /^python/ && /main\.py/' | wc -l)
+  wd_n=$(ps -eo comm,cmd --no-headers \
+    | awk '$1 ~ /^python/ && /ops\/watchdog\.py/' | wc -l)
+  zombies=$(ps -eo stat --no-headers | awk '$1 ~ /Z/' | wc -l)
+  echo ""
+  echo "─── 进程验证 ───"
+  echo "  main.py:    ${main_n} (期望 1)"
+  echo "  watchdog:   ${wd_n} (期望 1)"
+  echo "  观测台$(_dashboard_port): $(_port_up "$(_dashboard_port)" && echo 听着 || echo 未听)"
+  echo "  僵尸:       ${zombies}"
+  if [ "$main_n" = "1" ] && [ "$wd_n" = "1" ] && [ "$zombies" = "0" ] && _port_up "$(_dashboard_port)"; then
+    echo "  ✅ 全部干净"
+  else
+    echo "  ⚠️ 状态异常，./yc status 详查"
+  fi
+}
+
+case "${1:-attach}" in
+  attach|"")
+    if tmux has-session -t "$SESSION_T" 2>/dev/null; then
+      tmux attach -t "$SESSION_T"
+    else
+      echo "🧅 未检测到运行实例，启动中..."
+      _authorize_operator_live_start start || exit 1
+      _start_tmux || exit 1
+      _start_watchdog
+      _start_web
+      _verify_clean
+      echo "✅ 已启动，进入仪表盘..."
+      echo "   退出仪表盘：Ctrl+B 然后按 D（程序继续跑）"
+      sleep 1
+      tmux attach -t "$SESSION_T"
+    fi
+    ;;
+  start)
+    if tmux has-session -t "$SESSION_T" 2>/dev/null; then
+      echo "✅ main.py 已在运行"
+    else
+      _authorize_operator_live_start start || exit 1
+      _start_tmux || exit 1
+      echo "✅ main.py 已启动"
+    fi
+    # watchdog 单独检查并启动（即使 main 已在跑，也要确保 watchdog 在）
+    if pgrep -f "ops/watchdog.py" >/dev/null 2>&1; then
+      echo "✅ watchdog 已在运行"
+    else
+      _start_watchdog
+    fi
+    _start_web
+    _verify_clean
+    echo "提示: ./yc 进入仪表盘；网页 http://127.0.0.1:$(_dashboard_port)/overview"
+    ;;
+  stop)
+    tmux kill-session -t "$SESSION_T" 2>/dev/null
+    _kill_all_main
+    _kill_all_watchdog
+    _kill_web
+    python3 -m core.live_start_auth lease-off >/dev/null 2>&1 || true
+    echo "🧅 已停止 (main + watchdog + 网页)"
+    ;;
+  restart)
+    if [ "${YC_RESTART_REASON:-operator}" = "operator" ]; then
+      _authorize_operator_live_start restart || exit 1
+    fi
+    # 必须在停止旧主进程前验证授权并签发一次性启动票据。
+    # 否则票据失效会把有仓主进程停掉却无法重新拉起。
+    _prepare_live_start_ticket || exit 1
+    echo "🔄 重启中 (一并重启 main + watchdog)..."
+    echo "yc:$$:$(date +%s)" > "$RESTART_LOCK"
+    trap 'rm -f "$RESTART_LOCK"' EXIT
+    # 1) 先杀 watchdog（避免它在 main 死亡瞬间触发自动重启撞车）
+    _kill_all_watchdog
+    # 2) 杀 main + tmux
+    tmux kill-session -t "$SESSION_T" 2>/dev/null
+    _kill_all_main
+    # 3) 启 main
+    _start_tmux_with_ticket || exit 1
+    unset YC_RESTART_REASON
+    # 4) 启 watchdog + 网页（DASHBOARD_PORT，隧道才能打开）
+    _start_watchdog
+    _start_web
+    rm -f "$RESTART_LOCK"
+    trap - EXIT
+    _verify_clean
+    echo "✅ 已重启，使用 ./yc 进入仪表盘"
+    ;;
+  log)
+    tail -f "$DIR/yangcong.log"
+    ;;
+  web)
+    # 只拉观测台，绝不碰 main / watchdog
+    _start_web
+    if _port_up "$(_dashboard_port)"; then
+      echo "✅ 观测台 $(_dashboard_port) 听着（主进程未动）"
+    else
+      echo "✗ 观测台 $(_dashboard_port) 未听"
+      exit 1
+    fi
+    ;;
+  status)
+    echo "── tmux ──"
+    if tmux has-session -t "$SESSION_T" 2>/dev/null; then
+      echo "🧅 运行中（tmux session: $SESSION）"
+    else
+      echo "未运行"
+    fi
+    echo ""
+    echo "── main.py ──"
+    # 只匹配真正的 python 解释器进程（排除 tmux/bash 等命令行里包含 main.py 的）
+    _main_info=$(ps -eo pid,pcpu,pmem,etime,comm,cmd --no-headers \
+      | awk '$5 ~ /^python/ && /main\.py/ {print $1, $2, $3, $4}')
+    if [ -n "$_main_info" ]; then
+      echo "$_main_info" | awk '{print "  PID:", $1, "CPU:", $2"%", "MEM:", $3"%", "运行:", $4}'
+    else
+      echo "  未运行"
+    fi
+    echo ""
+    echo "── watchdog ──"
+    _wd_info=$(ps -eo pid,pcpu,pmem,etime,comm,cmd --no-headers \
+      | awk '$5 ~ /^python/ && /ops\/watchdog\.py/ {print $1, $2, $3, $4}')
+    if [ -n "$_wd_info" ]; then
+      echo "$_wd_info" | awk '{print "  PID:", $1, "CPU:", $2"%", "MEM:", $3"%", "运行:", $4}'
+    else
+      echo "  未运行"
+    fi
+    echo ""
+    echo "── 网页 ──"
+    _dash_port=$(_dashboard_port)
+    if _port_up "$_dash_port"; then echo "  $_dash_port 观测台  听着"; else echo "  $_dash_port 观测台  未听"; fi
+    echo "  本机打开: http://127.0.0.1:$_dash_port/overview"
+    echo "  隧道: ssh -L $_dash_port:127.0.0.1:$_dash_port <本机>"
+    echo "  tmux: yc-dash=$(tmux has-session -t \"$SESSION_DASH\" 2>/dev/null && echo 有 || echo 无)"
+    echo ""
+    echo "── 僵尸进程 ──"
+    _z=$(ps -eo pid,stat,cmd --no-headers | awk '$2 ~ /Z/ {print "  ZOMBIE:", $0}')
+    [ -z "$_z" ] && echo "  无" || echo "$_z"
+    ;;
+  *)
+    echo "用法: ./yc [attach|start|stop|restart|web|log|status]"
+    echo ""
+    echo "  (无参数)  进入仪表盘（未运行时自动启动 main+watchdog+网页）"
+    echo "  attach    同上"
+    echo "  start     启动 main+watchdog+观测台（不进仪表盘）"
+    echo "  web       只拉观测台（.env DASHBOARD_PORT），不碰主进程"
+    echo "  stop      停止 main+watchdog+网页"
+    echo "  restart   一并重启 main+watchdog；网页若已听则保持"
+    echo "  log       实时日志"
+    echo "  status    运行状态（含观测台端口）"
+    ;;
+esac

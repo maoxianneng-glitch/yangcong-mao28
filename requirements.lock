@@ -1,0 +1,32 @@
+# Python 3.12 / Linux 当前已验证依赖闭包。
+# 升级时由 requirements.in 重新解析生成；不要手工只改其中一行。
+aiodns==4.0.0
+aiohappyeyeballs==2.6.1
+aiohttp==3.13.5
+aiosignal==1.4.0
+anyio==4.13.0
+attrs==23.2.0
+certifi==2023.11.17
+cffi==2.0.0
+coincurve==21.0.0
+cryptography==41.0.7
+ccxt==4.5.52
+frozenlist==1.8.0
+h11==0.16.0
+httpcore==1.0.9
+httpx==0.28.1
+idna==3.6
+markdown-it-py==3.0.0
+mdurl==0.1.2
+multidict==6.7.1
+propcache==0.4.1
+pycares==5.0.1
+pycparser==3.0
+Pygments==2.17.2
+python-dotenv==1.2.2
+python-telegram-bot==22.7
+requests==2.31.0
+rich==13.7.1
+setuptools==68.1.2
+typing_extensions==4.15.0
+yarl==1.23.0

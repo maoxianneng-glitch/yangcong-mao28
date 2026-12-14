@@ -1,0 +1,39 @@
+{
+  "status": "pass",
+  "baseline_build": {
+    "status": "failed",
+    "reason": "Missing Node type declarations caused Vite ProxyServer.on type errors"
+  },
+  "fixes": [
+    "Explicit @types/node 20.19.0 development dependency",
+    "Unreachable ResearchPage wrapper removed",
+    "Three unused formatting/scope functions and two unused type aliases removed",
+    "Generated Vite and TypeScript files removed from version control",
+    "App and node TypeScript configurations separated with cache in .cache",
+    "Runtime health component and types extracted without body/schema changes",
+    "Manual request ID construction shared with authentication regression coverage",
+    "Development proxy follows DASHBOARD_PORT instead of hard-coded 8787"
+  ],
+  "tests": {
+    "api": 6,
+    "proxy_config": 2,
+    "existing_hl_working_tree": 8,
+    "passed": 16,
+    "failed": 0
+  },
+  "working_tree_build": "passed_with_pre_existing_hl_edits",
+  "standalone_index_build": "passed_without_pre_existing_hl_edits",
+  "health_bar_body_unchanged": true,
+  "route_declarations_unchanged": true,
+  "unreachable_source_modules": [],
+  "pre_existing_hl_changes_preserved_and_unstaged": true,
+  "publication": {
+    "live_dist_overwritten": false,
+    "main_restarted": false,
+    "account_or_order_requests": false
+  },
+  "limitations": [
+    "No browser end-to-end interaction test",
+    "Static output was validated in temporary directories and was not published"
+  ]
+}
